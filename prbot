@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""prbot — 24/7 Project R (RagnaBlocks) assistant.
+
+Two data sources, both stdlib-only:
+  1. project-r.app JSON API  — live world state (MVP board, market, castles, rankings)
+  2. the game's own TSV tables, extracted from RagnaBlocks-238.apk into ~/prbot/data
+     (itemnames, mobinfo, mapnames, mapspawns, mobspawns, mobdrops, mapdrops, droprarity)
+
+Usage:
+  prbot status                 server + population + WOE summary
+  prbot mvp                    boss board, nearest spawn window first
+  prbot hunt <mob|item>        best maps to farm it (spawn weight x drop chance)
+  prbot drops <mob>            what a mob drops, with chance and item names
+  prbot market [item]          vendor listings, cheapest first
+  prbot castle                 WOE castles and owners
+  prbot rank                   top players / guilds / hall of fame
+  prbot events                 upcoming event calendar
+  prbot digest                 everything, compact — for Telegram
+  prbot watch [--interval N]   daemon: alert on state changes
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://project-r.app"
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prbot", "data")
+if not os.path.isdir(DATA):
+    DATA = os.path.expanduser("~/prbot/data")
+STATE = os.path.expanduser("~/prbot/state.json")
+UA = "Mozilla/5.0 (X11; Linux x86_64) prbot/1.0"
+
+# TSV column meanings, worked out from the APK tables.
+MOBINFO_COLS = ("id", "name", "level", "element", "size_id", "size", "race", "?", "hp")
+
+
+# --------------------------------------------------------------------------- http
+
+def get(path, timeout=20.0):
+    req = urllib.request.Request(API + path, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return {"_error": e.code, "_path": path}
+    except Exception as e:
+        return {"_error": f"{type(e).__name__}: {e}", "_path": path}
+
+
+def iso(ts):
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def rel(ts, now=None):
+    d = iso(ts)
+    if not d:
+        return "?"
+    now = now or dt.datetime.now(dt.timezone.utc)
+    delta = (d - now).total_seconds()
+    sign = "" if delta >= 0 else "-"
+    delta = abs(delta)
+    if delta < 90:
+        return f"{sign}{delta:.0f}s"
+    if delta < 5400:
+        return f"{sign}{delta / 60:.0f}m"
+    if delta < 172800:
+        return f"{sign}{delta / 3600:.1f}h"
+    return f"{sign}{delta / 86400:.1f}d"
+
+
+# ------------------------------------------------------------------------- tsv db
+
+class GameDB:
+    """Lazy loader over the TSV tables shipped inside the APK."""
+
+    def __init__(self, data_dir=DATA):
+        self.dir = data_dir
+        self._items = None
+        self._mobs = None
+        self._maps = None
+        self._spawns = None      # map -> [(mob_id, weight)]
+        self._mob_maps = None    # mob  -> [(map, weight)]
+        self._mob_drops = None   # mob  -> [(item_id, chance, kind)]
+        self._map_drops = None   # map  -> [(item_id, a, b)]
+
+    def _rows(self, name):
+        path = os.path.join(self.dir, name)
+        if not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if not line or line.startswith("#"):
+                    continue
+                yield line.split("\t")
+
+    @property
+    def items(self):
+        if self._items is None:
+            self._items = {r[0]: r[1] for r in self._rows("itemnames.tsv") if len(r) > 1}
+        return self._items
+
+    def item_name(self, item_id):
+        return self.items.get(str(item_id), f"#{item_id}")
+
+    @property
+    def mobs(self):
+        if self._mobs is None:
+            d = {}
+            for r in self._rows("mobinfo.tsv"):
+                if len(r) < 3:
+                    continue
+                d[r[0]] = dict(zip(MOBINFO_COLS, r + [""] * (len(MOBINFO_COLS) - len(r))))
+            self._mobs = d
+        return self._mobs
+
+    def mob_name(self, mob_id):
+        m = self.mobs.get(str(mob_id))
+        return m["name"] if m else f"#{mob_id}"
+
+    @property
+    def maps(self):
+        if self._maps is None:
+            self._maps = {r[0]: r[1] for r in self._rows("mapnames.tsv") if len(r) > 1}
+        return self._maps
+
+    def map_name(self, map_id):
+        return self.maps.get(map_id, map_id)
+
+    def _build_spawns(self):
+        if self._spawns is not None:
+            return
+        self._spawns, self._mob_maps = {}, {}
+        for r in self._rows("mapspawns.tsv"):
+            if len(r) < 3:
+                continue
+            try:
+                w = int(r[2])
+            except ValueError:
+                continue
+            self._spawns.setdefault(r[0], []).append((r[1], w))
+            self._mob_maps.setdefault(r[1], []).append((r[0], w))
+        for k in self._spawns:
+            self._spawns[k].sort(key=lambda x: -x[1])
+        for k in self._mob_maps:
+            self._mob_maps[k].sort(key=lambda x: -x[1])
+
+    def spawns_on(self, map_id):
+        self._build_spawns()
+        return self._spawns.get(map_id, [])
+
+    def maps_of(self, mob_id):
+        self._build_spawns()
+        return self._mob_maps.get(str(mob_id), [])
+
+    def drops_of(self, mob_id):
+        if self._mob_drops is None:
+            d = {}
+            for r in self._rows("mobdrops.tsv"):
+                if len(r) < 3:
+                    continue
+                try:
+                    ch = int(r[2])
+                except ValueError:
+                    continue
+                d.setdefault(r[0], []).append((r[1], ch, r[3] if len(r) > 3 else "drop"))
+            for k in d:
+                d[k].sort(key=lambda x: -x[1])
+            self._mob_drops = d
+        return self._mob_drops.get(str(mob_id), [])
+
+    def map_drops(self, map_id):
+        if self._map_drops is None:
+            d = {}
+            for r in self._rows("mapdrops.tsv"):
+                if len(r) < 2:
+                    continue
+                d.setdefault(r[0], []).append(r[1:])
+            self._map_drops = d
+        return self._map_drops.get(map_id, [])
+
+    def resolve(self, query):
+        """Return ('mob'|'item', id) for a name or numeric id."""
+        q = query.strip()
+        if q.isdigit():
+            if q in self.mobs:
+                return "mob", int(q)
+            if q in self.items:
+                return "item", int(q)
+            return None, None
+        low = q.lower()
+        for mid, m in self.mobs.items():
+            if m.get("name", "").lower() == low:
+                return "mob", int(mid)
+        for mid, m in self.mobs.items():
+            if low in m.get("name", "").lower():
+                return "mob", int(mid)
+        for iid, name in self.items.items():
+            if name.lower() == low:
+                return "item", int(iid)
+        for iid, name in self.items.items():
+            if low in name.lower():
+                return "item", int(iid)
+        return None, None
+
+
+DB = GameDB()
+
+
+# ----------------------------------------------------------------------- commands
+
+def cmd_status(_args):
+    s = get("/api/status")
+    w = get("/api/woe")
+    owners = [c for c in (w.get("castles") or []) if c.get("owner")]
+    print(f"Project R · {s.get('_error') or 'online'}")
+    print(f"  players      {s.get('players')}   in world {s.get('inWorld')}   vendors {s.get('vendors')}")
+    print(f"  checked at   {s.get('checkedAt')}")
+    woe = s.get("woe") or {}
+    print(f"  WOE active   {woe.get('active') or 'none'}   next {woe.get('next')}")
+    print(f"  castles held {len(owners)}/{len(w.get('castles') or [])}")
+    for c in owners[:10]:
+        print(f"    {c['name']:<20} {c['region']:<18} owner={c['owner']} eco={c['economy']} def={c['defense']}")
+    h = get("/api/highlights")
+    king = h.get("king")
+    if king:
+        print(f"  King of Emperium  {king}")
+    return s
+
+
+def cmd_mvp(args):
+    d = get("/api/mvp")
+    bosses = d.get("bosses") or []
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = []
+    for b in bosses:
+        win = b.get("window") or {}
+        rows.append((b, win.get("from"), win.get("to")))
+    # nearest spawn window first; alive-but-unknown last
+    rows.sort(key=lambda r: (iso(r[1]) is None, iso(r[1]) or now))
+    alive = sum(1 for b, _, _ in rows if b.get("status") == "alive")
+    total = len(bosses)
+    if getattr(args, "limit", 0):
+        rows = rows[:args.limit]
+    print(f"MVP board · {total} bosses · {alive} alive · {total - alive} respawning"
+          + (f" · showing {len(rows)}" if len(rows) < total else ""))
+    print(f"{'BOSS':<20} {'MAP':<26} {'LV':>3} {'STATUS':<11} {'SPAWN WINDOW':<26} LAST KILL")
+    for b, f, t in rows:
+        win = f"{rel(f)} → {rel(t)}" if f else "—"
+        lk = b.get("lastKill") or {}
+        who = f"{lk.get('by', '?')} {rel(lk.get('at'))}" if lk else "—"
+        print(f"{b.get('name', '?'):<20} {b.get('mapName', '?')[:25]:<26} "
+              f"{b.get('level', '?'):>3} {b.get('status', '?'):<11} {win:<26} {who}")
+    if not getattr(args, "json", False):
+        return
+    print(json.dumps(d, indent=1)[:4000])
+
+
+def cmd_hunt(args):
+    kind, ident = DB.resolve(args.query)
+    if not kind:
+        print(f"no mob or item matches {args.query!r}", file=sys.stderr)
+        return
+    if kind == "mob":
+        name = DB.mob_name(ident)
+        m = DB.mobs.get(str(ident), {})
+        print(f"Hunting {name} (#{ident}) — lv {m.get('level')} {m.get('element')} "
+              f"{m.get('size')}/{m.get('race')} hp {m.get('hp')}")
+        spots = DB.maps_of(ident)
+        if not spots:
+            print("  no spawn table for this mob")
+        total = sum(w for _, w in spots) or 1
+        for map_id, w in spots[:12]:
+            drops = DB.drops_of(ident)
+            print(f"  {DB.map_name(map_id):<30} {map_id:<16} weight {w:>4} "
+                  f"({100 * w / total:.1f}% of spawns)")
+        if drops:
+            print("  drops: " + ", ".join(
+                f"{DB.item_name(i)} {c / 100:.2f}%{' [' + k + ']' if k != 'drop' else ''}"
+                for i, c, k in drops[:8]))
+        return
+    # item: which mobs drop it, ranked by chance x spawn weight
+    name = DB.item_name(ident)
+    print(f"Farming {name} (#{ident})")
+    ranked = []
+    for mid in DB.mobs:
+        for iid, ch, kind_ in DB.drops_of(mid):
+            if str(iid) == str(ident):
+                w = sum(x[1] for x in DB.maps_of(mid)) or 0
+                maps = DB.maps_of(mid)
+                ranked.append((ch * max(w, 1), ch, w, mid, maps[0][0] if maps else "?"))
+    ranked.sort(key=lambda x: -x[0])
+    if not ranked:
+        print("  nothing in the drop tables carries this item")
+        return
+    for score, ch, w, mid, map_id in ranked[:12]:
+        print(f"  {DB.mob_name(mid):<24} chance {ch / 100:>6.2f}%  spawn weight {w:>5}  "
+              f"best map {DB.map_name(map_id)}")
+
+
+def cmd_drops(args):
+    kind, ident = DB.resolve(args.query)
+    if not kind:
+        print(f"no match for {args.query!r}", file=sys.stderr)
+        return
+    if kind != "mob":
+        cmd_hunt(args)
+        return
+    m = DB.mobs.get(str(ident), {})
+    print(f"{DB.mob_name(ident)} — lv {m.get('level')} {m.get('element')} "
+          f"{m.get('size')} {m.get('race')} hp {m.get('hp')}")
+    for iid, ch, kind_ in DB.drops_of(ident):
+        tag = "" if kind_ == "drop" else f" [{kind_}]"
+        print(f"  {DB.item_name(iid):<34} {ch / 100:>6.2f}%{tag}")
+
+
+def cmd_market(args):
+    d = get("/api/market")
+    shops, selling = d.get("shops"), d.get("selling") or []
+    print(f"Market · {shops} shops · {len(selling)} listings · {len(d.get('buying') or [])} buy orders")
+    rows = selling
+    if args.query:
+        kind, ident = DB.resolve(args.query)
+        if kind == "item":
+            rows = [r for r in selling if str(r.get("itemId")) == str(ident)]
+        else:
+            rows = [r for r in selling
+                    if args.query.lower() in str(r.get("item", "")).lower()]
+    if not rows:
+        print("  no listing matches")
+        return
+    rows.sort(key=lambda r: (r.get("price") or 10 ** 9) / max(r.get("amount") or 1, 1))
+    print(f"{'ITEM':<28} {'STACK':>8} {'/ea':>9} {'QTY':>6} {'REF':>4} {'CARDS':<18} VENDOR / MAP")
+    for r in rows[:25]:
+        price, qty = r.get("price") or 0, r.get("amount") or 1
+        per = price / max(qty, 1)
+        per_s = f"{per:.2f}" if per < 10 else f"{per:.0f}"
+        cards = ",".join(str(c) for c in (r.get("cards") or []))[:17]
+        print(f"{str(r.get('item'))[:27]:<28} {price:>8} {per_s:>9} {qty:>6} "
+              f"{r.get('refine', 0):>4} {cards:<18} {r.get('vendor')} @ {r.get('mapName')}")
+    if args.json:
+        print(json.dumps(rows[:50], indent=1))
+
+
+def cmd_castle(_args):
+    w = get("/api/woe")
+    cs = w.get("castles") or []
+    held = [c for c in cs if c.get("owner")]
+    print(f"WOE · {len(cs)} castles · {len(held)} held")
+    by_region = {}
+    for c in cs:
+        by_region.setdefault(c.get("region", "?"), []).append(c)
+    for region, items in by_region.items():
+        print(f"\n  {region}")
+        for c in items:
+            mark = f"{c['owner']}" if c.get("owner") else "—"
+            print(f"    {c['name']:<20} {c['map']:<16} realm {c.get('realm')} "
+                  f"open={str(c.get('open')):<5} owner={mark}")
+
+
+def cmd_rank(_args):
+    h = get("/api/highlights")
+    for key, title in (("topPlayers", "Top players"), ("topGuilds", "Top guilds")):
+        rows = h.get(key) or []
+        print(f"\n{title}")
+        for i, r in enumerate(rows, 1):
+            if isinstance(r, dict):
+                name = r.get("name") or r.get("guild") or "?"
+                extra = " ".join(f"{k}={v}" for k, v in r.items()
+                                 if k not in ("name", "guild") and not isinstance(v, (list, dict)))
+            else:
+                name, extra = str(r), ""
+            print(f"  {i:>2}. {name:<28} {extra}")
+    king = h.get("king")
+    castles = h.get("castles")
+    if king:
+        print(f"\nKing of Emperium: {king}")
+    if castles:
+        print(f"Castles: {castles}")
+    hof = get("/api/hall-of-fame")
+    cur = hof.get("current") or []
+    if cur:
+        print(f"\nHall of Fame · week {hof.get('currentWeek')}")
+        for t in cur[:12]:
+            holders = ", ".join(f"#{x.get('place')} {x.get('name')} ({x.get('stat')})"
+                                for x in (t.get("holders") or [])[:3])
+            print(f"  {t.get('category'):<12} {t.get('titleName'):<22} {holders}")
+
+
+def cmd_events(_args):
+    h = get("/api/highlights")
+    now = dt.datetime.now(dt.timezone.utc)
+    cal = h.get("calendar") or []
+    print(f"Event calendar · {len(cal)} entries")
+    for c in cal:
+        live = "LIVE " if c.get("live") else ""
+        print(f"  {live}{str(c.get('name')):<30} {c.get('kind'):<8} "
+              f"{rel(c.get('startsAt'), now)}  ({c.get('startsAt')})")
+
+
+def cmd_digest(_args):
+    s = get("/api/status")
+    m = get("/api/mvp")
+    h = get("/api/highlights")
+    now = dt.datetime.now(dt.timezone.utc)
+    out = [f"**Project R** · {s.get('players')} online, {s.get('inWorld')} in world"]
+    bosses = [b for b in (m.get("bosses") or []) if (b.get("window") or {}).get("from")]
+    bosses.sort(key=lambda b: iso(b["window"]["from"]) or now)
+    soon = [b for b in bosses if iso(b["window"]["from"]) and
+            0 <= (iso(b["window"]["from"]) - now).total_seconds() <= 6 * 3600]
+    if soon:
+        out.append("\n**MVP spawn ≤6h:**")
+        for b in soon[:6]:
+            lk = b.get("lastKill") or {}
+            out.append(f"- {b['name']} @ {b.get('mapName')} — {rel(b['window']['from'])} "
+                       f"(last kill {lk.get('by', '?')} {rel(lk.get('at'))})")
+    else:
+        out.append("\nNo MVP window inside 6h.")
+    cal = [c for c in (h.get("calendar") or []) if c.get("live")]
+    if cal:
+        out.append("\n**Live now:** " + ", ".join(str(c.get("name")) for c in cal[:5]))
+    nxt = [c for c in (h.get("calendar") or [])
+           if c.get("startsAt") and iso(c["startsAt"]) and
+           0 <= (iso(c["startsAt"]) - now).total_seconds() <= 12 * 3600]
+    if nxt:
+        out.append("**Next events:** " + ", ".join(
+            f"{c.get('name')} {rel(c.get('startsAt'), now)}" for c in nxt[:5]))
+    woe = s.get("woe") or {}
+    out.append(f"\n**WOE:** active={woe.get('active') or 'none'} next={woe.get('next')}")
+    return "\n".join(out)
+
+
+def cmd_watch(args):
+    """Poll and print only what changed. Built for cron: exit 0 = nothing new."""
+    prev = {}
+    if os.path.isfile(STATE):
+        try:
+            with open(STATE) as fh:
+                prev = json.load(fh)
+        except json.JSONDecodeError:
+            prev = {}
+    m = get("/api/mvp")
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    kills = {str(b.get("mob")): (b.get("lastKill") or {}).get("at")
+             for b in (m.get("bosses") or [])}
+    new_kills = {k: v for k, v in kills.items() if prev.get("kills", {}).get(k) != v}
+    s = get("/api/status")
+    players = s.get("inWorld")
+    delta_players = None
+    if prev.get("players") is not None and players is not None:
+        delta_players = players - prev["players"]
+    with open(STATE, "w") as fh:
+        json.dump({"kills": kills, "players": players, "at": now}, fh)
+    if not new_kills and not delta_players:
+        return 0
+    lines = [f"[prbot {now}]"]
+    for mid, at in new_kills.items():
+        lines.append(f"  MVP killed: {DB.mob_name(mid)} @ {rel(at)}")
+    if delta_players is not None:
+        lines.append(f"  population {players} ({delta_players:+d})")
+    print("\n".join(lines))
+    return 1
+
+
+# -------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(prog="prbot", description="Project R / RagnaBlocks assistant")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="server + population + WOE")
+    p = sub.add_parser("mvp", help="boss board, nearest window first")
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("hunt", help="best maps to farm a mob or item")
+    p.add_argument("query")
+    p = sub.add_parser("drops", help="drop table for a mob")
+    p.add_argument("query")
+    p = sub.add_parser("market", help="vendor listings")
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--json", action="store_true")
+    sub.add_parser("castle", help="WOE castles and owners")
+    sub.add_parser("rank", help="top players / guilds / hall of fame")
+    sub.add_parser("events", help="event calendar")
+    sub.add_parser("digest", help="compact Telegram-ready summary")
+    p = sub.add_parser("watch", help="print only what changed (cron friendly)")
+    p.add_argument("--interval", type=int, default=0, help="loop every N seconds")
+
+    a = ap.parse_args()
+    if a.cmd == "status":
+        cmd_status(a)
+    elif a.cmd == "mvp":
+        cmd_mvp(a)
+    elif a.cmd == "hunt":
+        cmd_hunt(a)
+    elif a.cmd == "drops":
+        cmd_drops(a)
+    elif a.cmd == "market":
+        cmd_market(a)
+    elif a.cmd == "castle":
+        cmd_castle(a)
+    elif a.cmd == "rank":
+        cmd_rank(a)
+    elif a.cmd == "events":
+        cmd_events(a)
+    elif a.cmd == "digest":
+        print(cmd_digest(a))
+    elif a.cmd == "watch":
+        if a.interval:
+            while True:
+                cmd_watch(a)
+                time.sleep(a.interval)
+        else:
+            sys.exit(cmd_watch(a))
+
+
+if __name__ == "__main__":
+    main()

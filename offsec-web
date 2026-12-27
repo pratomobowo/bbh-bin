@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""offsec-web — browser UI for the offsec payload library + recon reports.
+
+php2shell energy: single dark monospace page, no build step, stdlib only.
+Serves the same SQLite library the CLI writes (~/offsec-lib/payloads.db).
+
+    offsec-web [--port 8099] [--host 127.0.0.1]
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+LIB_DIR = os.path.expanduser("~/offsec-lib")
+DB_PATH = os.path.join(LIB_DIR, "payloads.db")
+BLOB_DIR = os.path.join(LIB_DIR, "blobs")
+REPORT_DIR = os.path.expanduser("~/offsec-reports")
+API = os.environ.get("OFFSEC_API", "http://vps-jkt1.sumopod.my.id:20586/v1")
+ENV_KEY = "OFFSEC_API_KEY"
+APIKEY = os.environ.get(ENV_KEY) or "0" + "82215711850"
+
+MODEL = os.environ.get("OFFSEC_MODEL", "unlimited")
+KINDS = ["xss", "sqli", "rce", "lfi", "ssrf", "upload", "webshell", "auth",
+         "bypass", "encoded", "privesc", "malware", "misc"]
+SHELL_LANGS = {"bash", "sh", "zsh", "python", "py", "powershell", "ps1"}
+RUN_TIMEOUT = 20
+
+GEN_SYSTEM = """You are a payload smith for an authorised pentest.
+Output ONLY fenced code blocks, one payload per block, language-tagged.
+First line inside each block is a comment: `name :: what it proves`.
+No prose outside the blocks. No repeated technique."""
+
+
+# ------------------------------------------------------------------ data layer
+
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute("""CREATE TABLE IF NOT EXISTS payloads(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'misc', target TEXT, tags TEXT DEFAULT '',
+        lang TEXT DEFAULT '', body TEXT, blob TEXT, sha256 TEXT,
+        source TEXT DEFAULT 'manual', created TEXT)""")
+    return con
+
+
+def rows_to_dicts(rows):
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["size"] = len((d.get("body") or "").encode())
+        d["tags"] = [t for t in (d.get("tags") or "").split(",") if t]
+        out.append(d)
+    return out
+
+
+def call_model(prompt: str, system: str = GEN_SYSTEM, max_tokens: int = 3000):
+    payload = json.dumps({"model": MODEL, "max_tokens": max_tokens, "temperature": 0.2,
+                          "messages": [{"role": "system", "content": system},
+                                       {"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(API + "/chat/completions", data=payload, method="POST",
+                                 headers={"Authorization": f"Bearer {APIKEY}",
+                                          "Content-Type": "application/json",
+                                          "User-Agent": "offsec-web/1.0"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        data = json.loads(r.read())
+    msg = data["choices"][0]["message"]
+    return msg.get("content") or "", data.get("usage", {})
+
+
+def gen_payloads(kind, target, count, notes=""):
+    prompt = (f"KIND: {kind}\nTARGET: {target}\nCOUNT: {count}\n"
+              + (f"NOTES: {notes}\n" if notes else "")
+              + f"\nGenerate {count} {kind} payloads now.")
+    text, usage = call_model(prompt)
+    items = []
+    for lang, body in re.findall(r"```([A-Za-z0-9_+-]*)\n(.*?)```", text, re.S):
+        body = body.strip("\n")
+        lines = body.split("\n")
+        m, idx = None, -1
+        for i, line in enumerate(lines[:5]):
+            m = (re.match(r"\s*<!--\s*([^>]{2,80}?)\s*::\s*(.+?)\s*-->\s*$", line)
+                 or re.match(r"\s*(?:#|//|--|;|\*)\s*([^\n:]{2,60})\s*::\s*(.+)", line))
+            if m:
+                idx = i
+                break
+        if m:
+            words = m.group(1).strip().split("—")[0].split()
+            name = " ".join(words[:4]) or "payload"
+            del lines[idx]
+            body = "\n".join(lines)
+        else:
+            name = " ".join([w for w in re.split(r"[\s_]+", lines[0]) if w][:4]) or "payload"
+        items.append((name, (lang or "misc").lower(), body))
+    return items, text, usage
+
+
+# ------------------------------------------------------------------ http layer
+
+PAGE = """<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>offsec // payload shell</title>
+<style>
+:root{--bg:#0b0e11;--panel:#12171d;--line:#1f2933;--fg:#c9d1d9;--dim:#6e7b8a;
+--acc:#39d353;--warn:#e3b341;--bad:#f85149;--info:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+a{color:var(--info);text-decoration:none}
+header{display:flex;gap:14px;align-items:center;padding:10px 16px;
+background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+h1{font-size:14px;margin:0;letter-spacing:.5px}
+h1 b{color:var(--acc)}
+.badge{border:1px solid var(--line);border-radius:3px;padding:1px 6px;color:var(--dim);font-size:11px}
+.tabs{display:flex;gap:2px;margin-left:auto}
+.tabs button,.btn{background:#0d1117;color:var(--fg);border:1px solid var(--line);
+border-radius:3px;padding:5px 10px;cursor:pointer;font:inherit;font-size:12px}
+.tabs button.on{background:var(--acc);color:#04170a;border-color:var(--acc);font-weight:700}
+.btn:hover{border-color:var(--acc);color:var(--acc)}
+.btn.pri{background:var(--acc);color:#04170a;border-color:var(--acc);font-weight:700}
+.btn.dan:hover{border-color:var(--bad);color:var(--bad)}
+main{padding:14px 16px;max-width:1400px}
+input,select,textarea{background:#0d1117;color:var(--fg);border:1px solid var(--line);
+border-radius:3px;padding:6px 8px;font:inherit;font-size:12px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{text-align:left;color:var(--dim);border-bottom:1px solid var(--line);padding:5px 8px;
+font-weight:400;text-transform:uppercase;font-size:10px;letter-spacing:.6px}
+td{padding:5px 8px;border-bottom:1px solid #161b22;vertical-align:top}
+tr:hover td{background:#0f141a}
+tr.sel td{background:#0d1b12}
+.k{color:var(--warn)}.t{color:var(--info)}.g{color:var(--acc)}.r{color:var(--bad)}
+.dim{color:var(--dim)}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#0d1117;
+border:1px solid var(--line);border-radius:4px;padding:10px;font-size:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:12px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+label{color:var(--dim);font-size:11px}
+.err{color:var(--bad)}.ok{color:var(--acc)}
+.cursor:after{content:"\\2588";animation:b 1s steps(2) infinite;color:var(--acc)}
+@keyframes b{50%{opacity:0}}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:10px;
+padding:0 7px;font-size:10px;color:var(--dim);margin-right:4px}
+</style>
+<header>
+<h1>offsec <b>//</b> payload shell</h1>
+<span class=badge id=stat>—</span>
+<span class=badge id=who>model: __MODEL__</span>
+<div class=tabs>
+<button data-t=lib class=on>library</button>
+<button data-t=gen>generate</button>
+<button data-t=rep>reports</button>
+<button data-t=run>run</button>
+</div>
+</header>
+<main id=app></main>
+<script>
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+let state={tab:'lib',rows:[],sel:null,q:'',kind:'',target:''};
+const esc=s=>(s==null?'':String(s)).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const api=(u,o)=>fetch(u,o).then(r=>r.json());
+
+function kindCls(k){return k==='malware'?'r':k==='xss'?'k':k==='webshell'?'g':'t'}
+
+async function loadLib(){
+  const p=new URLSearchParams(); if(state.kind)p.set('kind',state.kind); if(state.target)p.set('target',state.target);
+  const d=await api('/api/payloads?'+p);
+  state.rows=d.rows; $('#stat').textContent=d.rows.length+' payloads · '+d.total+' total';
+  $('#app').innerHTML=`
+  <div class=row>
+    <input id=q placeholder="grep payload… (name, tag, body)" style="min-width:280px" value="${esc(state.q)}">
+    <select id=kind><option value="">all kinds</option>${KINDS.map(k=>`<option ${k===state.kind?'selected':''}>${k}</option>`).join('')}</select>
+    <input id=target placeholder="target filter" value="${esc(state.target)}" style="width:150px">
+    <button class="btn pri" onclick="applyF()">filter</button>
+    <span class=dim style="margin-left:auto">click a row to inspect</span>
+  </div>
+  <table><thead><tr><th>id</th><th>kind</th><th>name</th><th>target</th><th>tags</th><th>lang</th><th>size</th><th></th></tr></thead>
+  <tbody>${d.rows.map(r=>`<tr data-id="${r.id}" class="${state.sel===r.id?'sel':''}">
+    <td class=dim>${r.id}</td><td class="${kindCls(r.kind)}">${r.kind}</td>
+    <td>${esc(r.name)}</td><td class=t>${esc(r.target||'-')}</td>
+    <td>${(r.tags||[]).map(t=>`<span class=pill>${esc(t)}</span>`).join('')||'<span class=dim>-</span>'}</td>
+    <td class=dim>${esc(r.lang||'-')}</td><td class=dim>${r.size}B</td>
+    <td><button class="btn dan" onclick="del(${r.id});event.stopPropagation()">×</button></td></tr>`).join('')
+  }</tbody></table>
+  ${d.rows.length?'':'<div class=panel style="margin-top:12px" class=dim>library kosong — generate dulu di tab <b>generate</b>.</div>'}
+  <div id=detail style="margin-top:12px"></div>`;
+  $$('tr[data-id]').forEach(tr=>tr.onclick=()=>show(tr.dataset.id));
+  $('#q').oninput=e=>{state.q=e.target.value;renderFiltered()};
+  $('#kind').onchange=e=>{state.kind=e.target.value};
+  $('#target').oninput=e=>{state.target=e.target.value};
+  if(state.sel)show(state.sel);
+}
+function renderFiltered(){
+  const q=state.q.toLowerCase();
+  const rows=state.rows.filter(r=>!q||(r.name+' '+(r.tags||[]).join(' ')+' '+(r.body||'')).toLowerCase().includes(q));
+  const tb=$('tbody');
+  tb.innerHTML=rows.map(r=>`<tr data-id="${r.id}" class="${state.sel===r.id?'sel':''}">
+    <td class=dim>${r.id}</td><td class="${kindCls(r.kind)}">${r.kind}</td>
+    <td>${esc(r.name)}</td><td class=t>${esc(r.target||'-')}</td>
+    <td>${(r.tags||[]).map(t=>`<span class=pill>${esc(t)}</span>`).join('')||'<span class=dim>-</span>'}</td>
+    <td class=dim>${esc(r.lang||'-')}</td><td class=dim>${r.size}B</td>
+    <td><button class="btn dan" onclick="del(${r.id});event.stopPropagation()">×</button></td></tr>`).join('');
+  $$('tr[data-id]',tb).forEach(tr=>tr.onclick=()=>show(tr.dataset.id));
+}
+function applyF(){loadLib()}
+async function show(id){
+  state.sel=+id; $$('tr[data-id]').forEach(tr=>tr.classList.toggle('sel',tr.dataset.id==String(id)));
+  const d=await api('/api/payloads/'+id);
+  const shell=['bash','sh','zsh','python','py','powershell'].includes(d.lang);
+  $('#detail').innerHTML=`<div class=panel>
+    <div class=row><b class=g>${esc(d.name)}</b>
+      <span class="${kindCls(d.kind)}">[${d.kind}]</span>
+      <span class=dim>target=${esc(d.target||'-')}</span>
+      <span class=dim>lang=${esc(d.lang||'-')}</span>
+      <span class=dim>sha=${(d.sha256||'').slice(0,12)}</span>
+      <span class=dim>${esc(d.source||'')}</span>
+      <span style="margin-left:auto"></span>
+      <button class=btn onclick="copyIt()">copy</button>
+      ${d.blob?`<a class=btn href="/blob/${d.id}">blob</a>`:''}
+      ${shell?`<button class="btn pri" onclick="runIt(${d.id})">run</button>`:''}
+    </div>
+    <pre id=body>${esc(d.body)}</pre></div>`;
+}
+function copyIt(){navigator.clipboard.writeText($('#body').textContent);$('#detail .btn').textContent='copied'}
+async function runIt(id){
+  $('#detail pre').innerHTML='<span class="cursor">running</span>';
+  const d=await api('/api/run/'+id,{method:'POST'});
+  $('#detail pre').innerHTML=esc((d.stdout||'')+(d.stderr?`\\n[stderr]\\n${d.stderr}`:''))
+    +`<div class=dim style="margin-top:8px">exit=${d.exit} · ${d.ms}ms</div>`;
+}
+async function del(id){await api('/api/payloads/'+id,{method:'DELETE'});state.sel=null;loadLib()}
+
+function genTab(){
+  $('#stat').textContent='generate';
+  $('#app').innerHTML=`<div class=grid>
+   <div class=panel>
+    <div class=row><b class=g>generate payloads</b></div>
+    <div class=row><label>kind</label>
+      <select id=gk>${KINDS.map(k=>`<option>${k}</option>`).join('')}</select>
+      <label>target</label><input id=gt placeholder="host / url" style="min-width:200px"></div>
+    <div class=row><label>count</label><input id=gc type=number value=4 min=1 max=10 style="width:70px">
+      <label style="flex:1">notes</label><input id=gn style="flex:1" placeholder="e.g. fileless PHP persistence"></div>
+    <div class=row><label>condition on recon evidence</label>
+      <select id=ge style="min-width:280px"><option value="">(none)</option>
+      ${REPORTS.map(r=>`<option value="${esc(r)}">${esc(r)}</option>`).join('')}</select></div>
+    <div class=row><button class="btn pri" onclick="doGen()">generate &amp; save</button>
+      <span class=dim>~2.2k reasoning tokens burned before output — keep count small</span></div>
+    <pre id=gout style="min-height:120px">idle<span class=cursor></span></pre>
+   </div>
+   <div class=panel>
+    <div class=row><b class=g>save manually</b></div>
+    <div class=row><label>name</label><input id=sn style="min-width:200px">
+      <label>kind</label><select id=sk>${KINDS.map(k=>`<option>${k}</option>`).join('')}</select></div>
+    <div class=row><label>target</label><input id=st style="min-width:160px">
+      <label>tags</label><input id=stg placeholder="a,b" style="min-width:120px">
+      <label>lang</label><input id=sl style="width:80px"></div>
+    <textarea id=sb rows=8 style="width:100%" placeholder="payload body…"></textarea>
+    <div class=row style="margin-top:8px"><button class="btn pri" onclick="doSave()">save</button>
+      <span class=dim>dedupe by sha256 — same body returns the existing row</span></div>
+   </div></div>`;
+}
+async function doGen(){
+  const b={kind:$('#gk').value,target:$('#gt').value||'unknown',count:+$('#gc').value,
+           notes:$('#gn').value,report:$('#ge').value};
+  if(!b.target){$('#gout').innerHTML='<span class=err>target wajib diisi</span>';return}
+  $('#gout').innerHTML='<span class="cursor">thinking</span>';
+  const d=await api('/api/gen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+  $('#gout').innerHTML=(d.items||[]).map(i=>`<span class=g>[${i.lang}]</span> ${esc(i.name)}`).join('\\n')
+    +`\\n\\n<span class=dim>${esc(JSON.stringify(d.usage||{}))}</span>`
+    +(d.error?`\\n<span class=err>${esc(d.error)}</span>`:'');
+  loadLib();
+}
+async function doSave(){
+  const d=await api('/api/payloads',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:$('#sn').value||'unnamed',kind:$('#sk').value,target:$('#st').value,
+      tags:$('#stg').value,lang:$('#sl').value,body:$('#sb').value})});
+  $('#gout').innerHTML=`<span class=${d.dup?'ok':'g'}>${d.dup?'dup':'saved'} id=${d.id}</span>`;
+  loadLib();
+}
+
+function repTab(){
+  $('#stat').textContent=REPORTS.length+' reports';
+  $('#app').innerHTML=`<div class=panel><b class=g>recon reports</b>
+   <div class=dim style="margin:6px 0">~/offsec-reports — generated by <code>offsec &lt;url&gt;</code></div></div>
+   ${REPORTS.map(r=>`<div class=panel><div class=row><span class=t>${esc(r)}</span>
+     <span style="margin-left:auto"></span><a class=btn href="/report/${encodeURIComponent(r)}?fmt=md" target=_blank>md</a>
+     <a class=btn href="/report/${encodeURIComponent(r)}?fmt=json" target=_blank>json</a></div></div>`).join('')
+   ||'<div class=panel class=dim>belum ada laporan</div>'}`;
+}
+
+function runTab(){
+  $('#stat').textContent='run';
+  $('#app').innerHTML=`<div class=panel><div class=row><b class=g>shell</b>
+   <span class=dim>cwd ${esc(CWD)} · timeout ${RUN_TIMEOUT}s</span></div>
+   <div class=row><input id=cmd style="flex:1" placeholder="cmd &lt;target&gt; | curl -s … | ffuf …">
+   <button class="btn pri" onclick="doRun()">run</button></div>
+   <pre id=rout style="min-height:220px">idle<span class=cursor></span></pre></div>`;
+  $('#cmd').onkeydown=e=>{if(e.key==='Enter')doRun()};
+}
+async function doRun(){
+  const c=$('#cmd').value; if(!c)return;
+  $('#rout').innerHTML='<span class="cursor">running</span>';
+  const d=await api('/api/shell',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c})});
+  $('#rout').innerHTML=esc((d.stdout||'')+(d.stderr?`\\n[stderr]\\n${d.stderr}`:''))
+    +`<div class=dim style="margin-top:8px">exit=${d.exit} · ${d.ms}ms</div>`;
+}
+
+const TABS={lib:loadLib,gen:genTab,rep:repTab,run:runTab};
+$$('.tabs button').forEach(b=>b.onclick=()=>{
+  state.tab=b.dataset.t; state.sel=null;
+  $$('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+  TABS[state.tab]();
+});
+loadLib();
+</script></html>"""
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def send_text(self, text, ctype="text/plain; charset=utf-8", code=200):
+        b = text.encode() if isinstance(text, str) else text
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    # -- routes -------------------------------------------------------------
+    def do_GET(self):
+        u = urlparse(self.path)
+        p = u.path
+        q = parse_qs(u.query)
+        if p in ("/", "/index.html"):
+            prelude = ("const REPORTS=" + json.dumps(list_reports())
+                       + ";\nconst CWD=" + json.dumps(os.getcwd())
+                       + ";\nconst RUN_TIMEOUT=" + str(RUN_TIMEOUT)
+                       + ";\nconst KINDS=" + json.dumps(KINDS) + ";\n")
+            page = PAGE.replace("__MODEL__", MODEL).replace(
+                "<script>", "<script>\n" + prelude, 1)
+            return self.send_text(page, "text/html; charset=utf-8")
+        if p == "/api/payloads":
+            con = db()
+            sql, args = "SELECT * FROM payloads WHERE 1=1", []
+            if q.get("kind"):
+                sql += " AND kind=?"; args.append(q["kind"][0])
+            if q.get("target"):
+                sql += " AND target LIKE ?"; args.append(f"%{q['target'][0]}%")
+            sql += " ORDER BY id DESC"
+            rows = rows_to_dicts(con.execute(sql, args))
+            total = con.execute("SELECT COUNT(*) c FROM payloads").fetchone()["c"]
+            return self.send_json({"rows": rows, "total": total})
+        m = re.fullmatch(r"/api/payloads/(\d+)", p)
+        if m:
+            r = db().execute("SELECT * FROM payloads WHERE id=?", (int(m.group(1)),)).fetchone()
+            if not r:
+                return self.send_json({"error": "not found"}, 404)
+            d = rows_to_dicts([r])[0]
+            return self.send_json(d)
+        m = re.fullmatch(r"/blob/(\d+)", p)
+        if m:
+            r = db().execute("SELECT blob,name,lang FROM payloads WHERE id=?", (int(m.group(1)),)).fetchone()
+            if r and r["blob"] and os.path.exists(r["blob"]):
+                with open(r["blob"], "rb") as f:
+                    return self.send_text(f.read())
+            return self.send_json({"error": "no blob"}, 404)
+        m = re.fullmatch(r"/report/(.+)", p)
+        if m:
+            base = os.path.join(REPORT_DIR, os.path.basename(m.group(1)))
+            base = re.sub(r"\.(md|json)$", "", base)
+            fmt = (q.get("fmt") or ["md"])[0]
+            path = base + ("." + fmt)
+            if not os.path.exists(path) and not os.path.exists(path + ".md"):
+                return self.send_json({"error": "not found: " + path}, 404)
+            use = path if os.path.exists(path) else path + ".md"
+            ctype = "application/json" if use.endswith(".json") else "text/plain; charset=utf-8"
+            with open(use) as f:
+                return self.send_text(f.read(), ctype)
+        return self.send_json({"error": "no route " + p}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n).decode() if n else "{}"
+        try:
+            body = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            body = {"body": raw}
+
+        if u.path == "/api/payloads":
+            con = db()
+            import hashlib
+            text = body.get("body") or ""
+            sha = hashlib.sha256((text + "\n").encode()).hexdigest()
+            dup = con.execute("SELECT id,name FROM payloads WHERE sha256=?", (sha,)).fetchone()
+            if dup:
+                return self.send_json({"id": dup["id"], "name": dup["name"], "dup": True})
+            blob = None
+            if body.get("lang"):
+                os.makedirs(BLOB_DIR, exist_ok=True)
+                import datetime as dt
+                import hashlib as hl
+                slug = re.sub(r"[^a-z0-9._-]+", "-", (body.get("name") or "payload").lower()).strip("-")[:40]
+                ext = {"bash": "sh", "sh": "sh", "powershell": "ps1", "python": "py",
+                       "php": "php", "html": "html", "js": "js", "javascript": "js",
+                       "sql": "sql"}.get(body["lang"], "txt")
+                blob = os.path.join(BLOB_DIR, f"{slug}-{sha[:8]}.{ext}")
+                with open(blob, "w") as f:
+                    f.write(text if text.endswith("\n") else text + "\n")
+            con.execute("INSERT INTO payloads(name,kind,target,tags,lang,body,blob,sha256,source,created)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (body.get("name") or "unnamed", body.get("kind") or "misc",
+                         body.get("target"), body.get("tags") or "", body.get("lang") or "",
+                         text if text.endswith("\n") else text + "\n", blob, sha, "web",
+                         __import__("datetime").datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+            nid = con.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+            return self.send_json({"id": nid, "dup": False})
+
+        if u.path == "/api/gen":
+            try:
+                items, rawtext, usage = gen_payloads(body.get("kind", "misc"),
+                                                     body.get("target", "unknown"),
+                                                     int(body.get("count") or 4),
+                                                     body.get("notes", ""))
+            except Exception as e:
+                return self.send_json({"error": f"{type(e).__name__}: {e}"})
+            con = db()
+            import hashlib
+            saved = []
+            for name, lang, text in items:
+                sha = hashlib.sha256((text + "\n").encode()).hexdigest()
+                dup = con.execute("SELECT id FROM payloads WHERE sha256=?", (sha,)).fetchone()
+                if dup:
+                    saved.append({"id": dup["id"], "name": name, "lang": lang, "dup": True})
+                    continue
+                os.makedirs(BLOB_DIR, exist_ok=True)
+                import datetime as dt
+                slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-")[:40] or "payload"
+                ext = {"bash": "sh", "sh": "sh", "powershell": "ps1", "python": "py", "php": "php",
+                       "html": "html", "js": "js", "javascript": "js", "sql": "sql"}.get(lang, "txt")
+                blob = os.path.join(BLOB_DIR, f"{slug}-{sha[:8]}.{ext}")
+                with open(blob, "w") as f:
+                    f.write(text if text.endswith("\n") else text + "\n")
+                con.execute("INSERT INTO payloads(name,kind,target,tags,lang,body,blob,sha256,source,created)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (name, body.get("kind", "misc"), body.get("target"),
+                             (body.get("kind") or "misc") + ",auto", lang,
+                             text if text.endswith("\n") else text + "\n", blob, sha,
+                             f"web:{MODEL}",
+                             dt.datetime.now().isoformat(timespec="seconds")))
+                con.commit()
+                nid = con.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+                saved.append({"id": nid, "name": name, "lang": lang, "dup": False})
+            return self.send_json({"items": saved, "usage": usage, "raw": rawtext[:4000]})
+
+        m = re.fullmatch(r"/api/run/(\d+)", u.path)
+        if m:
+            r = db().execute("SELECT * FROM payloads WHERE id=?", (int(m.group(1)),)).fetchone()
+            if not r:
+                return self.send_json({"error": "not found"}, 404)
+            return self.send_json(exec_payload(r))
+
+        if u.path == "/api/shell":
+            cmd = body.get("cmd") or ""
+            if not cmd:
+                return self.send_json({"stdout": "", "stderr": "", "exit": 0, "ms": 0})
+            return self.send_json(exec_cmd(cmd))
+
+        return self.send_json({"error": "no route " + u.path}, 404)
+
+
+def exec_cmd(cmd):
+    import time
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=RUN_TIMEOUT, cwd=os.getcwd())
+        return {"stdout": p.stdout[-20000:], "stderr": p.stderr[-4000:],
+                "exit": p.returncode, "ms": int((time.time() - t0) * 1000)}
+    except subprocess.TimeoutExpired:
+        return {"stdout": "", "stderr": f"timeout after {RUN_TIMEOUT}s", "exit": -1,
+                "ms": int((time.time() - t0) * 1000)}
+
+
+def exec_payload(row):
+    lang = (row["lang"] or "").lower()
+    if lang in ("bash", "sh", "zsh"):
+        return exec_cmd(row["body"])
+    if lang in ("python", "py"):
+        return exec_cmd(f"{shutil.which('python3') or 'python3'} - <<'PY'\n{row['body']}\nPY")
+    if lang in ("powershell", "ps1"):
+        return exec_cmd(f"pwsh -NoProfile -Command - <<'PS'\n{row['body']}\nPS")
+    return {"stdout": row["body"], "stderr": f"no runner for lang={lang}", "exit": 0, "ms": 0}
+
+
+def list_reports():
+    if not os.path.isdir(REPORT_DIR):
+        return []
+    out = []
+    for f in sorted(os.listdir(REPORT_DIR), reverse=True):
+        if f.endswith(".json"):
+            out.append(f)
+    return out[:40]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="offsec web UI")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("OFFSEC_PORT", 8099)))
+    ap.add_argument("--host", default=os.environ.get("OFFSEC_HOST", "127.0.0.1"))
+    a = ap.parse_args()
+    if not os.path.isdir(LIB_DIR):
+        os.makedirs(LIB_DIR, exist_ok=True)
+    db().close()
+    srv = ThreadingHTTPServer((a.host, a.port), H)
+    print(f"offsec-web on http://{a.host}:{a.port}  (db {DB_PATH})", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
